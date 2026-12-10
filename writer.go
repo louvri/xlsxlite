@@ -136,24 +136,37 @@ func (sw *SheetWriter) writeHeader() error {
 	b.WriteString(`">`)
 	b.WriteByte('\n')
 
-	// Freeze panes
-	if sw.config.FreezeRow > 0 || sw.config.FreezeCol > 0 {
-		topLeft := CellRef(sw.config.FreezeCol, sw.config.FreezeRow+1)
-		b.WriteString(`<sheetViews><sheetView tabSelected="1" workbookViewId="0">`)
-		b.WriteString(`<pane`)
-		if sw.config.FreezeRow > 0 {
-			b.WriteString(` ySplit="`)
-			b.Write(strconv.AppendInt(nil, int64(sw.config.FreezeRow), 10))
-			b.WriteByte('"')
+	// The sheet's view: its frozen panes and gridlines. Only the first sheet is
+	// selected: Excel opens several selected sheets grouped, and an edit to one then
+	// changes them all.
+	frozen := sw.config.FreezeRow > 0 || sw.config.FreezeCol > 0
+	if frozen || sw.config.HideGridLines || sw.sheetIndex == 1 {
+		b.WriteString(`<sheetViews><sheetView`)
+		if sw.config.HideGridLines {
+			b.WriteString(` showGridLines="0"`)
 		}
-		if sw.config.FreezeCol > 0 {
-			b.WriteString(` xSplit="`)
-			b.Write(strconv.AppendInt(nil, int64(sw.config.FreezeCol), 10))
-			b.WriteByte('"')
+		if sw.sheetIndex == 1 {
+			b.WriteString(` tabSelected="1"`)
 		}
-		b.WriteString(` topLeftCell="`)
-		b.WriteString(topLeft)
-		b.WriteString(`" state="frozen"/>`)
+		b.WriteString(` workbookViewId="0">`)
+		if frozen {
+			b.WriteString(`<pane`)
+			if sw.config.FreezeCol > 0 {
+				b.WriteString(` xSplit="`)
+				b.Write(strconv.AppendInt(b.AvailableBuffer(), int64(sw.config.FreezeCol), 10))
+				b.WriteByte('"')
+			}
+			if sw.config.FreezeRow > 0 {
+				b.WriteString(` ySplit="`)
+				b.Write(strconv.AppendInt(b.AvailableBuffer(), int64(sw.config.FreezeRow), 10))
+				b.WriteByte('"')
+			}
+			b.WriteString(` topLeftCell="`)
+			b.WriteString(CellRef(sw.config.FreezeCol, sw.config.FreezeRow+1))
+			b.WriteString(`" activePane="`)
+			b.WriteString(activePane(sw.config.FreezeRow, sw.config.FreezeCol))
+			b.WriteString(`" state="frozen"/>`)
+		}
 		b.WriteString("</sheetView></sheetViews>\n")
 	}
 
@@ -223,6 +236,19 @@ func (sw *SheetWriter) WriteRow(row Row) error {
 
 	_, err := sw.zEntry.Write(b.Bytes())
 	return err
+}
+
+// activePane is the pane a sheet frozen at rows and cols scrolls: the one below and
+// right of the split.
+func activePane(rows, cols int) string {
+	switch {
+	case rows > 0 && cols > 0:
+		return "bottomRight"
+	case rows > 0:
+		return "bottomLeft"
+	default:
+		return "topRight"
+	}
 }
 
 func (sw *SheetWriter) appendCell(b *bytes.Buffer, colIdx, rowIdx int, cell Cell) {

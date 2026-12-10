@@ -233,8 +233,12 @@ xlsxlite.SheetConfig{
     },
     FreezeRow:  1,  // freeze first N rows
     FreezeCol:  2,  // freeze first N columns
+    HideGridLines: true, // hide the gridlines, as for a page of text
 }
 ```
+
+Only the first sheet opens selected: Excel opens several selected sheets
+grouped, and an edit to one would then change them all.
 
 ### Row options
 

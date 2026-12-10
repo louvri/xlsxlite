@@ -2206,3 +2206,42 @@ func TestSheetViewsBeforeCols(t *testing.T) {
 		t.Errorf("sheetViews at %d, cols at %d: CT_Worksheet puts sheetViews first", v, c)
 	}
 }
+
+// Only the first sheet is selected, so Excel does not open the frozen sheets
+// grouped; each frozen pane names the pane that scrolls.
+func TestSheetViews(t *testing.T) {
+	parts := writeParts(t, func(w *Writer) {
+		for _, c := range []SheetConfig{
+			{Name: "Guide", HideGridLines: true},
+			{Name: "Both", FreezeRow: 1, FreezeCol: 2},
+			{Name: "Rows", FreezeRow: 1},
+			{Name: "Cols", FreezeCol: 1},
+			{Name: "Plain"},
+		} {
+			sw, err := w.NewSheet(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = sw.WriteRow(MakeRow("a"))
+			_ = sw.Close()
+		}
+	})
+	for i, want := range []string{
+		`<sheetViews><sheetView showGridLines="0" tabSelected="1" workbookViewId="0"></sheetView></sheetViews>`,
+		`<sheetViews><sheetView workbookViewId="0"><pane xSplit="2" ySplit="1" topLeftCell="C2" activePane="bottomRight" state="frozen"/></sheetView></sheetViews>`,
+		`<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>`,
+		`<sheetViews><sheetView workbookViewId="0"><pane xSplit="1" topLeftCell="B1" activePane="topRight" state="frozen"/></sheetView></sheetViews>`,
+		"",
+	} {
+		part := parts[fmt.Sprintf("xl/worksheets/sheet%d.xml", i+1)]
+		if want == "" {
+			if strings.Contains(part, "<sheetViews>") {
+				t.Errorf("sheet %d has a sheet view, want none", i+1)
+			}
+			continue
+		}
+		if !strings.Contains(part, want) {
+			t.Errorf("sheet %d: no %s in\n%s", i+1, want, part)
+		}
+	}
+}

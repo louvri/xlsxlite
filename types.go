@@ -165,6 +165,8 @@ type SheetConfig struct {
 	MergeCells []MergeCell
 	FreezeRow  int // freeze panes: first N rows
 	FreezeCol  int // freeze panes: first N cols
+	// HideGridLines hides the sheet's gridlines, as for a page of text.
+	HideGridLines bool
 }
 
 // ──────────────────────────────────────────────
