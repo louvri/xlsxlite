@@ -1,10 +1,14 @@
 package xlsxlite
 
 import (
+	"archive/zip"
 	"bytes"
+	"encoding/xml"
+	"errors"
 	"fmt"
+	"io"
 	"math"
-	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -139,7 +143,7 @@ func TestParseCellRef(t *testing.T) {
 }
 
 func TestParseCellRefRoundTrip(t *testing.T) {
-	for col := 0; col < 100; col++ {
+	for col := range 100 {
 		for row := 1; row <= 10; row++ {
 			ref := CellRef(col, row)
 			gotCol, gotRow, err := ParseCellRef(ref)
@@ -691,7 +695,7 @@ func readAllRows(t *testing.T, r *Reader, name string) []*Row {
 	if err != nil {
 		t.Fatalf("OpenSheet(%q): %v", name, err)
 	}
-	defer iter.Close()
+	defer func() { _ = iter.Close() }()
 
 	var rows []*Row
 	for iter.Next() {
@@ -991,7 +995,9 @@ func TestMultipleSheets(t *testing.T) {
 		if iter.Row().Cells[0].Value != "Data from "+name {
 			t.Errorf("sheet %s: got %q", name, iter.Row().Cells[0].Value)
 		}
-		iter.Close()
+		if err := iter.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -1015,10 +1021,10 @@ func TestRowHeight(t *testing.T) {
 func TestRowIndex(t *testing.T) {
 	reader := writeAndRead(t, func(w *Writer) {
 		sw, _ := w.NewSheet(SheetConfig{Name: "RI"})
-		_ = sw.WriteRow(MakeRow("row1"))                               // auto row 1
-		_ = sw.WriteRow(MakeRow("row2"))                               // auto row 2
+		_ = sw.WriteRow(MakeRow("row1"))                                     // auto row 1
+		_ = sw.WriteRow(MakeRow("row2"))                                     // auto row 2
 		_ = sw.WriteRow(Row{Cells: []Cell{StringCell("row5")}, RowIndex: 5}) // explicit row 5
-		_ = sw.WriteRow(MakeRow("row6"))                               // auto row 6
+		_ = sw.WriteRow(MakeRow("row6"))                                     // auto row 6
 		_ = sw.Close()
 	})
 
@@ -1204,7 +1210,7 @@ func TestManyColumns(t *testing.T) {
 	if len(rows[0].Cells) != numCols {
 		t.Fatalf("got %d cols, want %d", len(rows[0].Cells), numCols)
 	}
-	for i := 0; i < numCols; i++ {
+	for i := range numCols {
 		if v := rows[0].Cells[i].Value.(float64); v != float64(i) {
 			t.Errorf("col %d = %v, want %d", i, v, i)
 		}
@@ -1244,7 +1250,7 @@ func TestManyRowsSmall(t *testing.T) {
 	n := 1000
 	reader := writeAndRead(t, func(w *Writer) {
 		sw, _ := w.NewSheet(SheetConfig{Name: "Many"})
-		for i := 0; i < n; i++ {
+		for i := range n {
 			_ = sw.WriteRow(MakeRow(fmt.Sprintf("r%d", i), i))
 		}
 		_ = sw.Close()
@@ -1322,8 +1328,7 @@ func TestReaderClose(t *testing.T) {
 }
 
 func TestReaderCloseWithFile(t *testing.T) {
-	path := "/tmp/xlsxlite_close_test.xlsx"
-	defer os.Remove(path)
+	path := filepath.Join(t.TempDir(), "xlsxlite_close_test.xlsx")
 
 	w, f, err := CreateFile(path)
 	if err != nil {
@@ -1333,7 +1338,9 @@ func TestReaderCloseWithFile(t *testing.T) {
 	_ = sw.WriteRow(MakeRow("data"))
 	_ = sw.Close()
 	_ = w.Close()
-	f.Close()
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	reader, err := OpenFile(path)
 	if err != nil {
@@ -1359,7 +1366,9 @@ func TestIteratorNextAfterClose(t *testing.T) {
 
 	iter, _ := reader.OpenSheet("S")
 	iter.Next() // read first row
-	iter.Close()
+	if err := iter.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	if iter.Next() {
 		t.Error("Next should return false after Close")
@@ -1379,7 +1388,9 @@ func TestIteratorErrNilOnSuccess(t *testing.T) {
 	if err := iter.Err(); err != nil {
 		t.Errorf("Err() = %v, want nil", err)
 	}
-	iter.Close()
+	if err := iter.Close(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // ──────────────────────────────────────────────
@@ -1387,8 +1398,7 @@ func TestIteratorErrNilOnSuccess(t *testing.T) {
 // ──────────────────────────────────────────────
 
 func TestCreateFileAndOpenFile(t *testing.T) {
-	path := "/tmp/xlsxlite_io_test.xlsx"
-	defer os.Remove(path)
+	path := filepath.Join(t.TempDir(), "xlsxlite_io_test.xlsx")
 
 	w, f, err := CreateFile(path)
 	if err != nil {
@@ -1410,21 +1420,23 @@ func TestCreateFileAndOpenFile(t *testing.T) {
 		StyledCell("Name", headerStyle),
 		StyledCell("Score", headerStyle),
 	}})
-	for i := 0; i < 50; i++ {
+	for i := range 50 {
 		_ = sw.WriteRow(MakeRow(fmt.Sprintf("Student %d", i+1), float64(50+i)))
 	}
 	_ = sw.Close()
 	_ = w.Close()
-	f.Close()
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	reader, err := OpenFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer reader.Close()
+	defer func() { _ = reader.Close() }()
 
 	iter, _ := reader.OpenSheet("Report")
-	defer iter.Close()
+	defer func() { _ = iter.Close() }()
 
 	count := 0
 	for iter.Next() {
@@ -1512,7 +1524,7 @@ func TestLargeFile(t *testing.T) {
 	sw, _ := w.NewSheet(SheetConfig{Name: "Large"})
 
 	rows := 100_000
-	for i := 0; i < rows; i++ {
+	for i := range rows {
 		_ = sw.WriteRow(MakeRow(fmt.Sprintf("Row %d", i), float64(i), i%2 == 0))
 	}
 	_ = sw.Close()
@@ -1523,7 +1535,7 @@ func TestLargeFile(t *testing.T) {
 
 	reader, _ := OpenReader(bytes.NewReader(data), int64(len(data)))
 	iter, _ := reader.OpenSheet("Large")
-	defer iter.Close()
+	defer func() { _ = iter.Close() }()
 
 	count := 0
 	for iter.Next() {
@@ -1579,7 +1591,7 @@ func TestSharedStringDedup(t *testing.T) {
 	// Write many rows with repeated strings to test dedup
 	reader := writeAndRead(t, func(w *Writer) {
 		sw, _ := w.NewSheet(SheetConfig{Name: "Dedup"})
-		for i := 0; i < 100; i++ {
+		for range 100 {
 			_ = sw.WriteRow(MakeRow("repeated", "value", "abc"))
 		}
 		_ = sw.Close()
@@ -1824,5 +1836,421 @@ func TestSafetyConstants(t *testing.T) {
 	}
 	if MaxGCSDownloadSize != 512<<20 {
 		t.Errorf("MaxGCSDownloadSize = %d", MaxGCSDownloadSize)
+	}
+}
+
+// ──────────────────────────────────────────────
+// Formulas, hyperlinks, comments and autofilters
+// ──────────────────────────────────────────────
+
+// writeParts writes an XLSX and returns its parts by path, each checked to be
+// well-formed XML.
+func writeParts(t *testing.T, fn func(w *Writer)) map[string]string {
+	t.Helper()
+	var buf bytes.Buffer
+	w := NewWriter(&buf)
+	fn(w)
+	if err := w.Close(); err != nil {
+		t.Fatalf("Writer.Close: %v", err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts := make(map[string]string, len(zr.File))
+	for _, f := range zr.File {
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := xml.NewDecoder(bytes.NewReader(data))
+		for {
+			if _, err := d.Token(); errors.Is(err, io.EOF) {
+				break
+			} else if err != nil {
+				t.Fatalf("%s is not well-formed XML: %v", f.Name, err)
+			}
+		}
+		parts[f.Name] = string(data)
+	}
+	return parts
+}
+
+func assertContains(t *testing.T, part, got string, wants ...string) {
+	t.Helper()
+	for _, want := range wants {
+		if !strings.Contains(got, want) {
+			t.Errorf("%s lacks %s", part, want)
+		}
+	}
+}
+
+func TestFormulaCells(t *testing.T) {
+	write := func(w *Writer) {
+		sw, _ := w.NewSheet(SheetConfig{Name: "F"})
+		_ = sw.WriteRow(MakeRow(1, 2))
+		_ = sw.WriteRow(Row{Cells: []Cell{
+			{Value: Formula{Expr: "=SUM(A1:B1)", Result: 3}, Type: CellTypeFormula},
+			{Value: Formula{Expr: `IF(A1<B1,"a&b","")`, Result: "a&b"}, Type: CellTypeFormula},
+			{Value: Formula{Expr: "A1<B1", Result: true}, Type: CellTypeFormula},
+			StyledCell(Formula{Expr: "A1/B1", Result: 0.5}, 0),
+			FormulaCell("NOW()"),
+			{Value: Formula{Expr: "1/0", Result: math.NaN()}, Type: CellTypeFormula},
+			{Value: Formula{Expr: "DATE(2024,1,2)", Result: time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)}, Type: CellTypeFormula},
+			{Value: Formula{Expr: "1/0", Result: math.Inf(1)}, Type: CellTypeFormula},
+			{Value: Formula{Expr: "-1/0", Result: float32(math.Inf(-1))}, Type: CellTypeFormula},
+		}})
+		_ = sw.Close()
+	}
+	parts := writeParts(t, write)
+	assertContains(t, "sheet1.xml", parts["xl/worksheets/sheet1.xml"],
+		`<c r="A2"><f>SUM(A1:B1)</f><v>3</v></c>`,
+		`<c r="B2" t="str"><f>IF(A1&lt;B1,"a&amp;b","")</f><v>a&amp;b</v></c>`,
+		`<c r="C2" t="b"><f>A1&lt;B1</f><v>1</v></c>`,
+		`<c r="D2"><f>A1/B1</f><v>0.5</v></c>`,
+		`<c r="E2"><f>NOW()</f></c>`,
+		`<c r="F2"><f>1/0</f></c>`,
+		`<c r="G2"><f>DATE(2024,1,2)</f><v>45293</v></c>`,
+		`<c r="H2"><f>1/0</f></c>`,
+		`<c r="I2"><f>-1/0</f></c>`)
+	assertContains(t, "workbook.xml", parts["xl/workbook.xml"], `<calcPr fullCalcOnLoad="1"/>`)
+
+	rows := readAllRows(t, writeAndRead(t, write), "F")
+	got := rows[1].Cells
+	if got[0].Value != 3.0 || got[1].Value != "a&b" || got[2].Value != true || got[3].Value != 0.5 || got[4].Type != CellTypeEmpty {
+		t.Errorf("stored results read back as %v", got)
+	}
+}
+
+func TestFormulaCellConstructors(t *testing.T) {
+	f := Formula{Expr: "1+1"}
+	for name, c := range map[string]Cell{
+		"FormulaCell": FormulaCell("1+1"),
+		"StyledCell":  StyledCell(f, 0),
+		"MakeRow":     MakeRow(f).Cells[0],
+	} {
+		if c.Type != CellTypeFormula || c.Value != f {
+			t.Errorf("%s = %+v, want a CellTypeFormula of %v", name, c, f)
+		}
+	}
+}
+
+func TestNoFormulaNoCalcPr(t *testing.T) {
+	parts := writeParts(t, func(w *Writer) {
+		sw, _ := w.NewSheet(SheetConfig{Name: "Plain"})
+		_ = sw.WriteRow(MakeRow("x"))
+		_ = sw.Close()
+	})
+	if strings.Contains(parts["xl/workbook.xml"], "calcPr") {
+		t.Error("workbook without formulas asks to be recalculated")
+	}
+	for _, p := range []string{"xl/worksheets/_rels/sheet1.xml.rels", "xl/comments1.xml", "xl/drawings/vmlDrawing1.vml"} {
+		if _, ok := parts[p]; ok {
+			t.Errorf("plain sheet has %s", p)
+		}
+	}
+	if strings.Contains(parts["[Content_Types].xml"], "vml") {
+		t.Error("content types list vml with no comments")
+	}
+}
+
+func TestHyperlinksCommentsAutoFilter(t *testing.T) {
+	parts := writeParts(t, func(w *Writer) {
+		sw, _ := w.NewSheet(SheetConfig{
+			Name:       "It's here",
+			MergeCells: []MergeCell{{StartCol: 0, StartRow: 5, EndCol: 1, EndRow: 5}},
+		})
+		_ = sw.WriteRow(MakeRow("id", "name", "link"))
+		for _, err := range []error{
+			sw.AddComment(0, 1, Comment{Author: "Ops", Text: "Ticket <id> & more\nline 2"}),
+			sw.AddComment(1, 1, Comment{Author: "Bot", Text: "b"}),
+			sw.AddComment(2, 1, Comment{Author: "Ops", Text: "c"}),
+			sw.AddHyperlink(2, 2, Hyperlink{URL: "https://example.com/t?a=1&b=2", Tooltip: `say "hi"`}),
+			sw.AddHyperlink(2, 3, Hyperlink{Location: "'Other'!A1"}),
+			sw.AddHyperlink(2, 4, Hyperlink{URL: "https://example.com/doc", Location: "part"}),
+			sw.AddComment(2, 2, Comment{Text: "a cell may hold a link and a comment"}),
+			sw.SetAutoFilter(0, 1, 2, 3),
+		} {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		_ = sw.WriteRow(MakeRow(1, "a", "open"))
+		_ = sw.Close()
+
+		other, _ := w.NewSheet(SheetConfig{Name: "Other"})
+		_ = other.WriteRow(MakeRow("x"))
+		_ = other.AddComment(0, 1, Comment{Author: "Ops", Text: "second sheet"})
+		_ = other.SetAutoFilter(0, 1, 0, 1)
+		_ = other.Close()
+	})
+
+	sheet := parts["xl/worksheets/sheet1.xml"]
+	assertContains(t, "sheet1.xml", sheet,
+		`<autoFilter ref="A1:C3"/>`,
+		`<hyperlink ref="C2" r:id="rId1" tooltip="say &quot;hi&quot;"/>`,
+		`<hyperlink ref="C3" location="'Other'!A1"/>`,
+		`<hyperlink ref="C4" r:id="rId2" location="part"/>`,
+		`<legacyDrawing r:id="rId4"/>`)
+	// CT_Worksheet order: sheetData, autoFilter, mergeCells, hyperlinks, legacyDrawing.
+	order := []string{"</sheetData>", "<autoFilter", "<mergeCells", "<hyperlinks>", "<legacyDrawing"}
+	for i := 1; i < len(order); i++ {
+		if strings.Index(sheet, order[i-1]) > strings.Index(sheet, order[i]) {
+			t.Errorf("%s comes after %s", order[i-1], order[i])
+		}
+	}
+	assertContains(t, "sheet1.xml.rels", parts["xl/worksheets/_rels/sheet1.xml.rels"],
+		`<Relationship Id="rId1" Type="`+relTypeHyperlink+`" Target="https://example.com/t?a=1&amp;b=2" TargetMode="External"/>`,
+		`<Relationship Id="rId2" Type="`+relTypeHyperlink+`" Target="https://example.com/doc" TargetMode="External"/>`,
+		`<Relationship Id="rId3" Type="`+relTypeComments+`" Target="../comments1.xml"/>`,
+		`<Relationship Id="rId4" Type="`+relTypeVMLDrawing+`" Target="../drawings/vmlDrawing1.vml"/>`)
+	assertContains(t, "comments1.xml", parts["xl/comments1.xml"],
+		`<authors><author>Ops</author><author>Bot</author><author></author></authors>`,
+		`<comment ref="A1" authorId="0"><text><t xml:space="preserve">Ticket &lt;id&gt; &amp; more`+"\n"+`line 2</t></text></comment>`,
+		`<comment ref="B1" authorId="1">`, `<comment ref="C1" authorId="0">`, `<comment ref="C2" authorId="2">`)
+	vml := parts["xl/drawings/vmlDrawing1.vml"]
+	assertContains(t, "vmlDrawing1.vml", vml, `<o:idmap v:ext="edit" data="1"/>`, `id="_x0000_s1025"`, `id="_x0000_s1028"`,
+		`<x:Anchor>3, 15, 0, 10, 5, 15, 4, 4</x:Anchor>`, `<x:Row>1</x:Row><x:Column>2</x:Column>`)
+	if n := strings.Count(vml, "<v:shape "); n != 4 {
+		t.Errorf("vmlDrawing1.vml has %d shapes, want 4", n)
+	}
+	// The second sheet's shape ids take the next block.
+	assertContains(t, "vmlDrawing2.vml", parts["xl/drawings/vmlDrawing2.vml"], `data="2"`, `id="_x0000_s2049"`)
+	assertContains(t, "sheet2.xml.rels", parts["xl/worksheets/_rels/sheet2.xml.rels"], `Id="rId1" Type="`+relTypeComments+`"`)
+	assertContains(t, "sheet2.xml", parts["xl/worksheets/sheet2.xml"], `<legacyDrawing r:id="rId2"/>`)
+
+	assertContains(t, "[Content_Types].xml", parts["[Content_Types].xml"],
+		`<Default Extension="vml" ContentType="application/vnd.openxmlformats-officedocument.vmlDrawing"/>`,
+		`<Override PartName="/xl/comments1.xml" `, `<Override PartName="/xl/comments2.xml" `)
+	assertContains(t, "workbook.xml", parts["xl/workbook.xml"],
+		`<definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">'It''s here'!$A$1:$C$3</definedName>`,
+		`<definedName name="_xlnm._FilterDatabase" localSheetId="1" hidden="1">'Other'!$A$1:$A$1</definedName></definedNames>`)
+}
+
+func TestVMLBlocksPastOneThousandComments(t *testing.T) {
+	parts := writeParts(t, func(w *Writer) {
+		sw, _ := w.NewSheet(SheetConfig{Name: "Many"})
+		for row := range 1500 {
+			_ = sw.AddComment(0, row+1, Comment{Text: "n"})
+		}
+		_ = sw.Close()
+		next, _ := w.NewSheet(SheetConfig{Name: "Next"})
+		_ = next.AddComment(0, 1, Comment{Text: "n"})
+		_ = next.Close()
+	})
+	assertContains(t, "vmlDrawing1.vml", parts["xl/drawings/vmlDrawing1.vml"], `data="1,2"`, `id="_x0000_s2524"`)
+	assertContains(t, "vmlDrawing2.vml", parts["xl/drawings/vmlDrawing2.vml"], `data="3"`, `id="_x0000_s3073"`)
+}
+
+func TestAnnotationErrors(t *testing.T) {
+	sw, err := NewWriter(io.Discard).NewSheet(SheetConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := Hyperlink{URL: "https://example.com"}
+	if err := sw.AddHyperlink(0, 1, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := sw.AddComment(0, 1, Comment{Text: "c"}); err != nil {
+		t.Fatal(err)
+	}
+	for name, err := range map[string]error{
+		"second link":        sw.AddHyperlink(0, 1, link),
+		"second comment":     sw.AddComment(0, 1, Comment{Text: "c"}),
+		"link to nowhere":    sw.AddHyperlink(1, 1, Hyperlink{Tooltip: "t"}),
+		"negative column":    sw.AddHyperlink(-1, 1, link),
+		"column past XFD":    sw.AddComment(MaxColumns, 1, Comment{}),
+		"row 0":              sw.AddComment(0, 0, Comment{}),
+		"row past the last":  sw.AddHyperlink(0, MaxRows+1, link),
+		"filter backwards":   sw.SetAutoFilter(2, 1, 0, 5),
+		"filter upside down": sw.SetAutoFilter(0, 5, 2, 1),
+		"filter off sheet":   sw.SetAutoFilter(0, 1, MaxColumns, 5),
+	} {
+		if err == nil {
+			t.Errorf("%s: no error", name)
+		}
+	}
+	if err := sw.SetAutoFilter(0, MaxRows, MaxColumns-1, MaxRows); err != nil {
+		t.Errorf("last row and column: %v", err)
+	}
+	long := strings.Repeat("x", maxLinkTextChars+1)
+	for name, l := range map[string]Hyperlink{
+		"long URL":      {URL: "https://example.com/" + strings.Repeat("x", maxURLLength)},
+		"long location": {Location: long},
+		"long tooltip":  {URL: "https://example.com", Tooltip: long},
+	} {
+		if err := sw.AddHyperlink(2, 1, l); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+	}
+	if err := sw.AddHyperlink(2, 1, Hyperlink{Location: strings.Repeat("é", maxLinkTextChars)}); err != nil {
+		t.Errorf("a location of %d characters: %v", maxLinkTextChars, err)
+	}
+	atLimit := "https://example.com/"
+	atLimit += strings.Repeat("é", maxURLLength-len(atLimit))
+	if err := sw.AddHyperlink(2, 2, Hyperlink{URL: atLimit}); err != nil {
+		t.Errorf("a URL of %d characters: %v", maxURLLength, err)
+	}
+
+	if err := sw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for name, err := range map[string]error{
+		"link after Close":    sw.AddHyperlink(3, 1, link),
+		"comment after Close": sw.AddComment(3, 1, Comment{}),
+		"filter after Close":  sw.SetAutoFilter(0, 1, 1, 1),
+		"row after Close":     sw.WriteRow(MakeRow("x")),
+		"second Close":        sw.Close(),
+	} {
+		if !errors.Is(err, ErrSheetClosed) {
+			t.Errorf("%s: %v, want ErrSheetClosed", name, err)
+		}
+	}
+}
+
+func TestHyperlinksPerSheetLimit(t *testing.T) {
+	sw, err := NewWriter(io.Discard).NewSheet(SheetConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := Hyperlink{Location: "A1"}
+	for i := range maxHyperlinks {
+		if err := sw.AddHyperlink(0, i+1, link); err != nil {
+			t.Fatalf("link %d: %v", i+1, err)
+		}
+	}
+	if err := sw.AddHyperlink(1, 1, link); err == nil {
+		t.Errorf("link %d: no error", maxHyperlinks+1)
+	}
+}
+
+func TestEmptyFormulaFailsTheRow(t *testing.T) {
+	parts := writeParts(t, func(w *Writer) {
+		sw, _ := w.NewSheet(SheetConfig{})
+		for _, expr := range []string{"", "=", " = "} {
+			if err := sw.WriteRow(MakeRow("a", Formula{Expr: expr})); err == nil {
+				t.Errorf("formula %q: no error", expr)
+			}
+		}
+		_ = sw.WriteRow(MakeRow("b"))
+		_ = sw.Close()
+	})
+	sheet := parts["xl/worksheets/sheet1.xml"]
+	assertContains(t, "sheet1.xml", sheet, `<row r="1"><c r="A1" t="s"><v>0</v></c></row>`)
+	if strings.Contains(sheet, "<f>") {
+		t.Error("an empty formula was written")
+	}
+}
+
+func TestTypedCellWithoutValue(t *testing.T) {
+	write := func(w *Writer) {
+		sw, _ := w.NewSheet(SheetConfig{Name: "S"})
+		_ = sw.WriteRow(Row{Cells: []Cell{{Type: CellTypeFormula}, StringCell("b")}})
+		_ = sw.Close()
+	}
+	assertContains(t, "sheet1.xml", writeParts(t, write)["xl/worksheets/sheet1.xml"], `<c r="A1"/>`)
+	if rows := readAllRows(t, writeAndRead(t, write), "S"); rows[0].Cells[1].Value != "b" {
+		t.Errorf("row read back as %v", rows[0].Cells)
+	}
+}
+
+func TestCharactersXMLDoesNotAllow(t *testing.T) {
+	parts := writeParts(t, func(w *Writer) { // writeParts fails on a malformed part
+		sw, _ := w.NewSheet(SheetConfig{Name: "S"})
+		_ = sw.WriteRow(MakeRow("tab\tok", "bell\a", "bad \xff utf-8", "\ufffe", Formula{Expr: "A1", Result: "a\x01b"}))
+		_ = sw.AddComment(0, 1, Comment{Author: "a\x00", Text: "bad\x0bchar"})
+		_ = sw.AddHyperlink(1, 1, Hyperlink{URL: "https://example.com/\x1f", Tooltip: "line1\nline2\r\tend"})
+		_ = sw.Close()
+	})
+	assertContains(t, "sharedStrings.xml", parts["xl/sharedStrings.xml"], "tab\tok", "bell\uFFFD", "bad \uFFFD utf-8", ">\uFFFD<")
+	assertContains(t, "sheet1.xml", parts["xl/worksheets/sheet1.xml"], "<v>a\uFFFDb</v>", `tooltip="line1&#10;line2&#13;&#9;end"`)
+	assertContains(t, "comments1.xml", parts["xl/comments1.xml"], "<author>a\uFFFD</author>", "bad\uFFFDchar")
+	assertContains(t, "sheet1.xml.rels", parts["xl/worksheets/_rels/sheet1.xml.rels"], "Target=\"https://example.com/\uFFFD\"")
+}
+
+func TestNumbersExcelCannotHold(t *testing.T) {
+	sheet := writeParts(t, func(w *Writer) {
+		sw, _ := w.NewSheet(SheetConfig{})
+		_ = sw.WriteRow(MakeRow(math.NaN(), math.Inf(1), float32(math.Inf(-1)), 1.5))
+		_ = sw.Close()
+	})["xl/worksheets/sheet1.xml"]
+	assertContains(t, "sheet1.xml", sheet, `<row r="1"><c r="A1"/><c r="B1"/><c r="C1"/><c r="D1"><v>1.5</v></c></row>`)
+}
+
+func TestCarriageReturnSurvives(t *testing.T) {
+	write := func(w *Writer) {
+		sw, _ := w.NewSheet(SheetConfig{Name: "S"})
+		_ = sw.WriteRow(MakeRow("a\r\nb"))
+		_ = sw.Close()
+	}
+	assertContains(t, "sharedStrings.xml", writeParts(t, write)["xl/sharedStrings.xml"], "a&#13;\nb")
+	if got := readAllRows(t, writeAndRead(t, write), "S")[0].Cells[0].Value; got != "a\r\nb" {
+		t.Errorf("read back as %q", got)
+	}
+}
+
+func TestNoteBoxStaysOnTheSheet(t *testing.T) {
+	parts := writeParts(t, func(w *Writer) {
+		sw, _ := w.NewSheet(SheetConfig{})
+		_ = sw.AddComment(0, 1, Comment{Text: "first"})
+		_ = sw.AddComment(MaxColumns-1, MaxRows, Comment{Text: "last"})
+		_ = sw.Close()
+	})
+	assertContains(t, "vmlDrawing1.vml", parts["xl/drawings/vmlDrawing1.vml"],
+		"<x:Anchor>1, 15, 0, 10, 3, 15, 4, 4</x:Anchor>",
+		"<x:Anchor>16381, 15, 1048571, 10, 16383, 15, 1048575, 4</x:Anchor>")
+}
+
+func TestSheetViewsBeforeCols(t *testing.T) {
+	sheet := writeParts(t, func(w *Writer) {
+		sw, _ := w.NewSheet(SheetConfig{ColWidths: map[int]float64{0: 20}, FreezeRow: 1})
+		_ = sw.Close()
+	})["xl/worksheets/sheet1.xml"]
+	if v, c := strings.Index(sheet, "<sheetViews>"), strings.Index(sheet, "<cols>"); v < 0 || c < v {
+		t.Errorf("sheetViews at %d, cols at %d: CT_Worksheet puts sheetViews first", v, c)
+	}
+}
+
+// Only the first sheet is selected, so Excel does not open the frozen sheets
+// grouped; each frozen pane names the pane that scrolls.
+func TestSheetViews(t *testing.T) {
+	parts := writeParts(t, func(w *Writer) {
+		for _, c := range []SheetConfig{
+			{Name: "Guide", HideGridLines: true},
+			{Name: "Both", FreezeRow: 1, FreezeCol: 2},
+			{Name: "Rows", FreezeRow: 1},
+			{Name: "Cols", FreezeCol: 1},
+			{Name: "Plain"},
+		} {
+			sw, err := w.NewSheet(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = sw.WriteRow(MakeRow("a"))
+			_ = sw.Close()
+		}
+	})
+	for i, want := range []string{
+		`<sheetViews><sheetView showGridLines="0" tabSelected="1" workbookViewId="0"></sheetView></sheetViews>`,
+		`<sheetViews><sheetView workbookViewId="0"><pane xSplit="2" ySplit="1" topLeftCell="C2" activePane="bottomRight" state="frozen"/></sheetView></sheetViews>`,
+		`<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>`,
+		`<sheetViews><sheetView workbookViewId="0"><pane xSplit="1" topLeftCell="B1" activePane="topRight" state="frozen"/></sheetView></sheetViews>`,
+		"",
+	} {
+		part := parts[fmt.Sprintf("xl/worksheets/sheet%d.xml", i+1)]
+		if want == "" {
+			if strings.Contains(part, "<sheetViews>") {
+				t.Errorf("sheet %d has a sheet view, want none", i+1)
+			}
+			continue
+		}
+		if !strings.Contains(part, want) {
+			t.Errorf("sheet %d: no %s in\n%s", i+1, want, part)
+		}
 	}
 }

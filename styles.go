@@ -1,21 +1,21 @@
 package xlsxlite
 
 import (
+	"bytes"
 	"fmt"
 	"io"
-	"strings"
 )
 
 // StyleSheet manages Excel styles and generates styles.xml content.
 // Styles in XLSX are composed of 4 independent tables (fonts, fills, borders, numFmts)
 // and a cross-reference table (cellXfs) that combines indices from each.
 type StyleSheet struct {
-	fonts    []Font
-	fills    []Fill
-	borders  []Border
-	numFmts  []numFmt
-	xfs      []cellXf
-	styles   []Style // original style objects, for dedup
+	fonts   []Font
+	fills   []Fill
+	borders []Border
+	numFmts []numFmt
+	xfs     []cellXf
+	styles  []Style // original style objects, for dedup
 }
 
 type numFmt struct {
@@ -381,10 +381,9 @@ func (ss *StyleSheet) writeXML(w io.Writer) error {
 	return write(`</styleSheet>`)
 }
 
+// escapeXMLAttr returns s escaped for a double-quoted XML attribute (see appendEscaped).
 func escapeXMLAttr(s string) string {
-	s = strings.ReplaceAll(s, "&", "&amp;")
-	s = strings.ReplaceAll(s, "<", "&lt;")
-	s = strings.ReplaceAll(s, ">", "&gt;")
-	s = strings.ReplaceAll(s, `"`, "&quot;")
-	return s
+	var b bytes.Buffer
+	appendEscaped(&b, s, true)
+	return b.String()
 }

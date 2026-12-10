@@ -3,11 +3,16 @@ package xlsxlite
 import (
 	"archive/zip"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
+	"math"
+	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Writer creates XLSX files using streaming writes.
@@ -18,11 +23,15 @@ type Writer struct {
 	styles     *StyleSheet
 	sheets     []sheetMeta
 	sharedStrs *sharedStringWriter
+	hasFormula bool // a formula was written: the workbook asks to be recalculated on load
+	vmlBlocks  int  // VML shape-id blocks of 1024 taken by earlier sheets' comments
 }
 
 type sheetMeta struct {
-	config SheetConfig
-	rID    string
+	config      SheetConfig
+	rID         string
+	autoFilter  string // range, e.g. "A1:F100"; "" = none
+	hasComments bool
 }
 
 // NewWriter creates a new streaming XLSX writer that writes to w.
@@ -51,6 +60,39 @@ type SheetWriter struct {
 	rowNum     int
 	sheetIndex int
 	buf        bytes.Buffer // reusable buffer for building row XML
+
+	// Written at Close, so kept until then: O(links + comments), not O(rows).
+	autoFilter string
+	links      []cellLink
+	comments   []cellComment
+	annotated  map[annotation]struct{} // cells already holding a link or a comment
+	closed     bool
+}
+
+// Excel's hyperlink limits: past them it reports the file as corrupt.
+const (
+	maxHyperlinks    = 65_530 // per worksheet
+	maxURLLength     = 2_079  // characters
+	maxLinkTextChars = 255    // characters of a Location or a Tooltip
+)
+
+// ErrSheetClosed is returned by a SheetWriter's methods once it is closed.
+var ErrSheetClosed = errors.New("sheet already closed")
+
+type cellLink struct {
+	ref string
+	Hyperlink
+}
+
+type cellComment struct {
+	col, row int
+	Comment
+}
+
+// annotation keys a cell's link or comment: Excel allows one of each per cell.
+type annotation struct {
+	col, row int
+	comment  bool
 }
 
 // NewSheet begins a new worksheet. You must call SheetWriter.Close()
@@ -94,6 +136,40 @@ func (sw *SheetWriter) writeHeader() error {
 	b.WriteString(`">`)
 	b.WriteByte('\n')
 
+	// The sheet's view, when it has one: its frozen panes and gridlines. Only the first
+	// sheet is selected: Excel opens several selected sheets grouped, and an edit to one
+	// then changes them all. With none selected, readers open the first.
+	frozen := sw.config.FreezeRow > 0 || sw.config.FreezeCol > 0
+	if frozen || sw.config.HideGridLines {
+		b.WriteString(`<sheetViews><sheetView`)
+		if sw.config.HideGridLines {
+			b.WriteString(` showGridLines="0"`)
+		}
+		if sw.sheetIndex == 1 {
+			b.WriteString(` tabSelected="1"`)
+		}
+		b.WriteString(` workbookViewId="0">`)
+		if frozen {
+			b.WriteString(`<pane`)
+			if sw.config.FreezeCol > 0 {
+				b.WriteString(` xSplit="`)
+				b.Write(strconv.AppendInt(b.AvailableBuffer(), int64(sw.config.FreezeCol), 10))
+				b.WriteByte('"')
+			}
+			if sw.config.FreezeRow > 0 {
+				b.WriteString(` ySplit="`)
+				b.Write(strconv.AppendInt(b.AvailableBuffer(), int64(sw.config.FreezeRow), 10))
+				b.WriteByte('"')
+			}
+			b.WriteString(` topLeftCell="`)
+			b.WriteString(CellRef(sw.config.FreezeCol, sw.config.FreezeRow+1))
+			b.WriteString(`" activePane="`)
+			b.WriteString(activePane(sw.config.FreezeRow, sw.config.FreezeCol))
+			b.WriteString(`" state="frozen"/>`)
+		}
+		b.WriteString("</sheetView></sheetViews>\n")
+	}
+
 	// Column widths
 	if len(sw.config.ColWidths) > 0 {
 		b.WriteString(`<cols>`)
@@ -115,27 +191,6 @@ func (sw *SheetWriter) writeHeader() error {
 		b.WriteString("</cols>\n")
 	}
 
-	// Freeze panes
-	if sw.config.FreezeRow > 0 || sw.config.FreezeCol > 0 {
-		topLeft := CellRef(sw.config.FreezeCol, sw.config.FreezeRow+1)
-		b.WriteString(`<sheetViews><sheetView tabSelected="1" workbookViewId="0">`)
-		b.WriteString(`<pane`)
-		if sw.config.FreezeRow > 0 {
-			b.WriteString(` ySplit="`)
-			b.Write(strconv.AppendInt(nil, int64(sw.config.FreezeRow), 10))
-			b.WriteByte('"')
-		}
-		if sw.config.FreezeCol > 0 {
-			b.WriteString(` xSplit="`)
-			b.Write(strconv.AppendInt(nil, int64(sw.config.FreezeCol), 10))
-			b.WriteByte('"')
-		}
-		b.WriteString(` topLeftCell="`)
-		b.WriteString(topLeft)
-		b.WriteString(`" state="frozen"/>`)
-		b.WriteString("</sheetView></sheetViews>\n")
-	}
-
 	b.WriteString("<sheetData>\n")
 
 	_, err := sw.zEntry.Write(b.Bytes())
@@ -146,12 +201,19 @@ func (sw *SheetWriter) writeHeader() error {
 // Rows must be written in sequential order. If Row.RowIndex is set (> 0),
 // it overrides the auto-incremented row number, allowing gaps between rows.
 func (sw *SheetWriter) WriteRow(row Row) error {
-	sw.rowNum++
-	rowIdx := sw.rowNum
+	if sw.closed {
+		return ErrSheetClosed
+	}
+	rowIdx := sw.rowNum + 1
 	if row.RowIndex > 0 {
 		rowIdx = row.RowIndex
-		sw.rowNum = rowIdx
 	}
+	for colIdx, cell := range row.Cells {
+		if f, ok := cell.Value.(Formula); ok && strings.TrimSpace(f.expr()) == "" {
+			return fmt.Errorf("write row: cell %s: empty formula", CellRef(colIdx, rowIdx))
+		}
+	}
+	sw.rowNum = rowIdx
 
 	b := &sw.buf
 	b.Reset()
@@ -174,6 +236,19 @@ func (sw *SheetWriter) WriteRow(row Row) error {
 
 	_, err := sw.zEntry.Write(b.Bytes())
 	return err
+}
+
+// activePane is the pane a sheet frozen at rows and cols scrolls: the one below and
+// right of the split.
+func activePane(rows, cols int) string {
+	switch {
+	case rows > 0 && cols > 0:
+		return "bottomRight"
+	case rows > 0:
+		return "bottomLeft"
+	default:
+		return "topRight"
+	}
 }
 
 func (sw *SheetWriter) appendCell(b *bytes.Buffer, colIdx, rowIdx int, cell Cell) {
@@ -205,11 +280,19 @@ func (sw *SheetWriter) appendCell(b *bytes.Buffer, colIdx, rowIdx int, cell Cell
 		b.WriteString(`</v></c>`)
 
 	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			b.WriteString(`/>`) // no number Excel can hold: an empty cell
+			break
+		}
 		b.WriteString(`><v>`)
 		b.Write(strconv.AppendFloat(b.AvailableBuffer(), v, 'f', -1, 64))
 		b.WriteString(`</v></c>`)
 
 	case float32:
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			b.WriteString(`/>`)
+			break
+		}
 		b.WriteString(`><v>`)
 		b.Write(strconv.AppendFloat(b.AvailableBuffer(), float64(v), 'f', -1, 32))
 		b.WriteString(`</v></c>`)
@@ -237,10 +320,12 @@ func (sw *SheetWriter) appendCell(b *bytes.Buffer, colIdx, rowIdx int, cell Cell
 		b.Write(strconv.AppendFloat(b.AvailableBuffer(), serial, 'f', -1, 64))
 		b.WriteString(`</v></c>`)
 
+	case Formula:
+		sw.parent.hasFormula = true
+		appendFormula(b, v)
+
 	case nil:
-		if cell.StyleID > 0 {
-			b.WriteString(`/>`)
-		}
+		b.WriteString(`/>`)
 
 	default:
 		s := fmt.Sprintf("%v", v)
@@ -249,6 +334,146 @@ func (sw *SheetWriter) appendCell(b *bytes.Buffer, colIdx, rowIdx int, cell Cell
 		b.Write(strconv.AppendInt(b.AvailableBuffer(), int64(idx), 10))
 		b.WriteString(`</v></c>`)
 	}
+}
+
+// expr is the formula as the file stores it: without surrounding spaces or a leading "=".
+func (f Formula) expr() string {
+	return strings.TrimPrefix(strings.TrimSpace(f.Expr), "=")
+}
+
+// appendFormula writes a formula cell's type, formula and stored result, from
+// after its style attribute to </c>. A NaN or infinite result is not stored.
+func appendFormula(b *bytes.Buffer, f Formula) {
+	switch r := f.Result.(type) {
+	case string:
+		b.WriteString(` t="str"`)
+	case bool:
+		b.WriteString(` t="b"`)
+	case float64:
+		if math.IsNaN(r) || math.IsInf(r, 0) {
+			f.Result = nil
+		}
+	case float32:
+		if math.IsNaN(float64(r)) || math.IsInf(float64(r), 0) {
+			f.Result = nil
+		}
+	}
+	b.WriteString(`><f>`)
+	appendEscapedXML(b, f.expr())
+	b.WriteString(`</f>`)
+	switch r := f.Result.(type) {
+	case string:
+		b.WriteString(`<v>`)
+		appendEscapedXML(b, r)
+		b.WriteString(`</v>`)
+	case bool:
+		if r {
+			b.WriteString(`<v>1</v>`)
+		} else {
+			b.WriteString(`<v>0</v>`)
+		}
+	case float64:
+		b.WriteString(`<v>`)
+		b.Write(strconv.AppendFloat(b.AvailableBuffer(), r, 'f', -1, 64))
+		b.WriteString(`</v>`)
+	case float32:
+		b.WriteString(`<v>`)
+		b.Write(strconv.AppendFloat(b.AvailableBuffer(), float64(r), 'f', -1, 32))
+		b.WriteString(`</v>`)
+	case int:
+		b.WriteString(`<v>`)
+		b.Write(strconv.AppendInt(b.AvailableBuffer(), int64(r), 10))
+		b.WriteString(`</v>`)
+	case int64:
+		b.WriteString(`<v>`)
+		b.Write(strconv.AppendInt(b.AvailableBuffer(), r, 10))
+		b.WriteString(`</v>`)
+	case time.Time:
+		b.WriteString(`<v>`)
+		b.Write(strconv.AppendFloat(b.AvailableBuffer(), TimeToExcelSerial(r), 'f', -1, 64))
+		b.WriteString(`</v>`)
+	}
+	b.WriteString(`</c>`)
+}
+
+// checkCell reports whether col (0-based) and row (1-based) are within Excel's limits.
+func checkCell(col, row int) error {
+	if col < 0 || col >= MaxColumns || row < 1 || row > MaxRows {
+		return fmt.Errorf("cell (col %d, row %d) out of range", col, row)
+	}
+	return nil
+}
+
+// annotate records a link or comment on a cell, refusing a second of the same kind.
+func (sw *SheetWriter) annotate(col, row int, comment bool) error {
+	if sw.closed {
+		return ErrSheetClosed
+	}
+	if err := checkCell(col, row); err != nil {
+		return err
+	}
+	key := annotation{col: col, row: row, comment: comment}
+	if _, dup := sw.annotated[key]; dup {
+		return fmt.Errorf("cell %s already has one", CellRef(col, row))
+	}
+	if sw.annotated == nil {
+		sw.annotated = make(map[annotation]struct{})
+	}
+	sw.annotated[key] = struct{}{}
+	return nil
+}
+
+// AddHyperlink links the cell at col (0-based) and row (1-based); it may be called
+// before or after the row is written, until Close. A cell holds one link. Excel's
+// limits apply: 65,530 links a sheet, a URL of 2,079 characters, and a Location or
+// Tooltip of 255.
+func (sw *SheetWriter) AddHyperlink(col, row int, link Hyperlink) error {
+	switch {
+	case link.URL == "" && link.Location == "":
+		return errors.New("add hyperlink: neither URL nor Location")
+	case len(sw.links) >= maxHyperlinks:
+		return fmt.Errorf("add hyperlink: more than %d on a sheet", maxHyperlinks)
+	case utf8.RuneCountInString(link.URL) > maxURLLength:
+		return fmt.Errorf("add hyperlink: URL longer than %d characters", maxURLLength)
+	case utf8.RuneCountInString(link.Location) > maxLinkTextChars,
+		utf8.RuneCountInString(link.Tooltip) > maxLinkTextChars:
+		return fmt.Errorf("add hyperlink: Location or Tooltip longer than %d characters", maxLinkTextChars)
+	}
+	if err := sw.annotate(col, row, false); err != nil {
+		return fmt.Errorf("add hyperlink: %w", err)
+	}
+	sw.links = append(sw.links, cellLink{ref: CellRef(col, row), Hyperlink: link})
+	return nil
+}
+
+// AddComment notes the cell at col (0-based) and row (1-based); it may be called
+// before or after the row is written, until Close. A cell holds one comment.
+func (sw *SheetWriter) AddComment(col, row int, c Comment) error {
+	if err := sw.annotate(col, row, true); err != nil {
+		return fmt.Errorf("add comment: %w", err)
+	}
+	sw.comments = append(sw.comments, cellComment{col: col, row: row, Comment: c})
+	return nil
+}
+
+// SetAutoFilter puts filter buttons on the first row of the range (columns 0-based,
+// rows 1-based), usually the header row over the rows written. A later call
+// replaces an earlier one; it takes effect at Close.
+func (sw *SheetWriter) SetAutoFilter(startCol, startRow, endCol, endRow int) error {
+	if sw.closed {
+		return fmt.Errorf("set autofilter: %w", ErrSheetClosed)
+	}
+	if err := checkCell(startCol, startRow); err != nil {
+		return fmt.Errorf("set autofilter: %w", err)
+	}
+	if err := checkCell(endCol, endRow); err != nil {
+		return fmt.Errorf("set autofilter: %w", err)
+	}
+	if endCol < startCol || endRow < startRow {
+		return errors.New("set autofilter: range ends before it starts")
+	}
+	sw.autoFilter = RangeRef(startCol, startRow, endCol, endRow)
+	return nil
 }
 
 // appendCellRef writes a cell reference like "A1" directly into the buffer.
@@ -267,13 +492,24 @@ func appendCellRef(b *bytes.Buffer, col, row int) {
 	b.Write(strconv.AppendInt(b.AvailableBuffer(), int64(row), 10))
 }
 
-// Close finalizes the sheet XML (closes sheetData, writes merge cells, etc.).
-// Must be called before creating another sheet or closing the Writer.
+// Close finalizes the sheet XML (closes sheetData, writes the autofilter, merge
+// cells, hyperlinks and comments). Must be called before creating another sheet
+// or closing the Writer.
 func (sw *SheetWriter) Close() error {
+	if sw.closed {
+		return ErrSheetClosed
+	}
+	sw.closed = true
 	b := &sw.buf
 	b.Reset()
 
 	b.WriteString("</sheetData>\n")
+
+	if sw.autoFilter != "" {
+		b.WriteString(`<autoFilter ref="`)
+		b.WriteString(sw.autoFilter)
+		b.WriteString("\"/>\n")
+	}
 
 	// Merge cells
 	if len(sw.config.MergeCells) > 0 {
@@ -288,9 +524,178 @@ func (sw *SheetWriter) Close() error {
 		b.WriteString("</mergeCells>\n")
 	}
 
+	// Relationships: rId1..n for the external links, then the comments and their drawing.
+	rels := 0
+	if len(sw.links) > 0 {
+		b.WriteString(`<hyperlinks>`)
+		for _, l := range sw.links {
+			b.WriteString(`<hyperlink ref="`)
+			b.WriteString(l.ref)
+			b.WriteByte('"')
+			if l.URL != "" {
+				rels++
+				b.WriteString(` r:id="rId`)
+				b.Write(strconv.AppendInt(b.AvailableBuffer(), int64(rels), 10))
+				b.WriteByte('"')
+			}
+			if l.Location != "" {
+				b.WriteString(` location="`)
+				b.WriteString(escapeXMLAttr(l.Location))
+				b.WriteByte('"')
+			}
+			if l.Tooltip != "" {
+				b.WriteString(` tooltip="`)
+				b.WriteString(escapeXMLAttr(l.Tooltip))
+				b.WriteByte('"')
+			}
+			b.WriteString(`/>`)
+		}
+		b.WriteString("</hyperlinks>\n")
+	}
+	if len(sw.comments) > 0 {
+		b.WriteString(`<legacyDrawing r:id="rId`)
+		b.Write(strconv.AppendInt(b.AvailableBuffer(), int64(rels+2), 10))
+		b.WriteString("\"/>\n")
+	}
+
 	b.WriteString(`</worksheet>`)
 
-	_, err := sw.zEntry.Write(b.Bytes())
+	if _, err := sw.zEntry.Write(b.Bytes()); err != nil {
+		return err
+	}
+
+	meta := &sw.parent.sheets[sw.sheetIndex-1]
+	meta.autoFilter = sw.autoFilter
+	meta.hasComments = len(sw.comments) > 0
+	return sw.writeParts(rels)
+}
+
+// writeParts writes the sheet's relationships, comments and their VML drawing, the
+// parts its hyperlinks and comments need; externalLinks is how many links have a URL.
+func (sw *SheetWriter) writeParts(externalLinks int) error {
+	if externalLinks == 0 && len(sw.comments) == 0 {
+		return nil
+	}
+	idx := strconv.Itoa(sw.sheetIndex)
+	b := &sw.buf
+	b.Reset()
+	b.WriteString(xmlHeader)
+	b.WriteString(`<Relationships xmlns="` + nsRelationships + `">`)
+	rels := 0
+	for _, l := range sw.links {
+		if l.URL == "" {
+			continue
+		}
+		rels++
+		b.WriteString(`<Relationship Id="rId`)
+		b.Write(strconv.AppendInt(b.AvailableBuffer(), int64(rels), 10))
+		b.WriteString(`" Type="` + relTypeHyperlink + `" Target="`)
+		b.WriteString(escapeXMLAttr(l.URL))
+		b.WriteString(`" TargetMode="External"/>`)
+	}
+	if len(sw.comments) > 0 {
+		b.WriteString(`<Relationship Id="rId` + strconv.Itoa(rels+1) + `" Type="` + relTypeComments + `" Target="../comments` + idx + `.xml"/>`)
+		b.WriteString(`<Relationship Id="rId` + strconv.Itoa(rels+2) + `" Type="` + relTypeVMLDrawing + `" Target="../drawings/vmlDrawing` + idx + `.vml"/>`)
+	}
+	b.WriteString(`</Relationships>`)
+	if err := sw.parent.writeEntry("xl/worksheets/_rels/sheet"+idx+".xml.rels", b.Bytes()); err != nil {
+		return err
+	}
+	if len(sw.comments) == 0 {
+		return nil
+	}
+
+	b.Reset()
+	sw.appendComments(b)
+	if err := sw.parent.writeEntry("xl/comments"+idx+".xml", b.Bytes()); err != nil {
+		return err
+	}
+	b.Reset()
+	sw.appendVML(b)
+	return sw.parent.writeEntry("xl/drawings/vmlDrawing"+idx+".vml", b.Bytes())
+}
+
+func (sw *SheetWriter) appendComments(b *bytes.Buffer) {
+	authors := make(map[string]int)
+	var names []string
+	for _, c := range sw.comments {
+		if _, ok := authors[c.Author]; !ok {
+			authors[c.Author] = len(names)
+			names = append(names, c.Author)
+		}
+	}
+	b.WriteString(xmlHeader)
+	b.WriteString(`<comments xmlns="` + nsSpreadsheetML + `"><authors>`)
+	for _, name := range names {
+		b.WriteString(`<author>`)
+		appendEscapedXML(b, name)
+		b.WriteString(`</author>`)
+	}
+	b.WriteString(`</authors><commentList>`)
+	for _, c := range sw.comments {
+		b.WriteString(`<comment ref="`)
+		appendCellRef(b, c.col, c.row)
+		b.WriteString(`" authorId="`)
+		b.Write(strconv.AppendInt(b.AvailableBuffer(), int64(authors[c.Author]), 10))
+		b.WriteString(`"><text><t xml:space="preserve">`)
+		appendEscapedXML(b, c.Text)
+		b.WriteString(`</t></text></comment>`)
+	}
+	b.WriteString(`</commentList></comments>`)
+}
+
+// appendVML writes the legacy drawing Excel needs to show the sheet's comments: one
+// hidden note box per comment, its shape ids in blocks of 1024 no other sheet uses.
+func (sw *SheetWriter) appendVML(b *bytes.Buffer) {
+	w := sw.parent
+	first := w.vmlBlocks + 1
+	w.vmlBlocks += len(sw.comments)/1024 + 1
+
+	b.WriteString(`<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel">`)
+	b.WriteString(`<o:shapelayout v:ext="edit"><o:idmap v:ext="edit" data="`)
+	for blk := first; blk <= w.vmlBlocks; blk++ {
+		if blk > first {
+			b.WriteByte(',')
+		}
+		b.Write(strconv.AppendInt(b.AvailableBuffer(), int64(blk), 10))
+	}
+	b.WriteString(`"/></o:shapelayout>`)
+	b.WriteString(`<v:shapetype id="_x0000_t202" coordsize="21600,21600" o:spt="202" path="m,l,21600r21600,l21600,xe">`)
+	b.WriteString(`<v:stroke joinstyle="miter"/><v:path gradientshapeok="t" o:connecttype="rect"/></v:shapetype>`)
+	for i, c := range sw.comments {
+		b.WriteString(`<v:shape id="_x0000_s`)
+		b.Write(strconv.AppendInt(b.AvailableBuffer(), int64(first*1024+i+1), 10))
+		b.WriteString(`" type="#_x0000_t202" style="position:absolute;margin-left:59.25pt;margin-top:1.5pt;width:108pt;height:59.25pt;z-index:`)
+		b.Write(strconv.AppendInt(b.AvailableBuffer(), int64(i+1), 10))
+		b.WriteString(`;visibility:hidden" fillcolor="#ffffe1" o:insetmode="auto">`)
+		b.WriteString(`<v:fill color2="#ffffe1"/><v:shadow on="t" color="black" obscured="t"/><v:path o:connecttype="none"/>`)
+		b.WriteString(`<v:textbox style="mso-direction-alt:auto"><div style="text-align:left"></div></v:textbox>`)
+		// Anchor (0-based col, row): from (col+1, row-1) to (col+3, row+3), where Excel
+		// puts a new note, moved back inside the sheet at its right and bottom edges.
+		b.WriteString(`<x:ClientData ObjectType="Note"><x:MoveWithCells/><x:SizeWithCells/><x:Anchor>`)
+		left := min(c.col+1, MaxColumns-3)
+		top := min(max(c.row-2, 0), MaxRows-5)
+		for j, n := range [8]int{left, 15, top, 10, left + 2, 15, top + 4, 4} {
+			if j > 0 {
+				b.WriteString(", ")
+			}
+			b.Write(strconv.AppendInt(b.AvailableBuffer(), int64(n), 10))
+		}
+		b.WriteString(`</x:Anchor><x:AutoFill>False</x:AutoFill><x:Row>`)
+		b.Write(strconv.AppendInt(b.AvailableBuffer(), int64(c.row-1), 10))
+		b.WriteString(`</x:Row><x:Column>`)
+		b.Write(strconv.AppendInt(b.AvailableBuffer(), int64(c.col), 10))
+		b.WriteString(`</x:Column></x:ClientData></v:shape>`)
+	}
+	b.WriteString(`</xml>`)
+}
+
+func (w *Writer) writeEntry(path string, data []byte) error {
+	entry, err := w.zw.Create(path)
+	if err != nil {
+		return fmt.Errorf("create %s: %w", path, err)
+	}
+	_, err = entry.Write(data)
 	return err
 }
 
@@ -367,10 +772,7 @@ func (w *Writer) writeWorkbook() error {
 		return err
 	}
 	for i, sheet := range w.sheets {
-		name := escapeXMLAttr(sheet.config.Name)
-		if name == "" {
-			name = "Sheet" + strconv.Itoa(i+1)
-		}
+		name := escapeXMLAttr(sheetName(sheet.config.Name, i))
 		if err := write(`<sheet name="` + name + `" sheetId="` + strconv.Itoa(i+1) + `" r:id="` + sheet.rID + `"/>`); err != nil {
 			return err
 		}
@@ -378,7 +780,53 @@ func (w *Writer) writeWorkbook() error {
 	if err := write("\n" + `</sheets>` + "\n"); err != nil {
 		return err
 	}
+	if err := w.writeFilterNames(write); err != nil {
+		return err
+	}
+	if w.hasFormula {
+		if err := write(`<calcPr fullCalcOnLoad="1"/>` + "\n"); err != nil {
+			return err
+		}
+	}
 	return write(`</workbook>`)
+}
+
+// writeFilterNames writes the hidden _FilterDatabase name Excel keeps for each
+// sheet's autofilter.
+func (w *Writer) writeFilterNames(write func(string) error) error {
+	var names strings.Builder
+	for i, sheet := range w.sheets {
+		if sheet.autoFilter == "" {
+			continue
+		}
+		start, end, _ := strings.Cut(sheet.autoFilter, ":")
+		names.WriteString(`<definedName name="_xlnm._FilterDatabase" localSheetId="` + strconv.Itoa(i) + `" hidden="1">`)
+		names.WriteString(escapeXMLAttr(quoteSheetName(sheetName(sheet.config.Name, i)) + "!" + absoluteRef(start) + ":" + absoluteRef(end)))
+		names.WriteString(`</definedName>`)
+	}
+	if names.Len() == 0 {
+		return nil
+	}
+	return write(`<definedNames>` + names.String() + `</definedNames>` + "\n")
+}
+
+// sheetName is the name the workbook gives the sheet at index i.
+func sheetName(name string, i int) string {
+	if name == "" {
+		return "Sheet" + strconv.Itoa(i+1)
+	}
+	return name
+}
+
+// quoteSheetName quotes a sheet name for a formula or defined name.
+func quoteSheetName(name string) string {
+	return "'" + strings.ReplaceAll(name, "'", "''") + "'"
+}
+
+// absoluteRef turns a cell reference like "A1" into "$A$1".
+func absoluteRef(ref string) string {
+	i := strings.IndexFunc(ref, func(r rune) bool { return r >= '0' && r <= '9' })
+	return "$" + ref[:i] + "$" + ref[i:]
 }
 
 func (w *Writer) writeWorkbookRels() error {
@@ -464,6 +912,11 @@ func (w *Writer) writeContentTypes() error {
 	if err := write(`<Default Extension="xml" ContentType="application/xml"/>` + "\n"); err != nil {
 		return err
 	}
+	if slices.ContainsFunc(w.sheets, func(s sheetMeta) bool { return s.hasComments }) {
+		if err := write(`<Default Extension="vml" ContentType="application/vnd.openxmlformats-officedocument.vmlDrawing"/>` + "\n"); err != nil {
+			return err
+		}
+	}
 
 	// Workbook
 	if err := write(`<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` + "\n"); err != nil {
@@ -472,8 +925,14 @@ func (w *Writer) writeContentTypes() error {
 
 	// Sheets
 	ct := "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"
-	for i := range w.sheets {
+	for i, sheet := range w.sheets {
 		if err := write(`<Override PartName="/xl/worksheets/sheet` + strconv.Itoa(i+1) + `.xml" ContentType="` + ct + `"/>` + "\n"); err != nil {
+			return err
+		}
+		if !sheet.hasComments {
+			continue
+		}
+		if err := write(`<Override PartName="/xl/comments` + strconv.Itoa(i+1) + `.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml"/>` + "\n"); err != nil {
 			return err
 		}
 	}
@@ -555,24 +1014,54 @@ func (ss *sharedStringWriter) writeXML(w io.Writer) error {
 	return err
 }
 
+// appendEscapedXML writes s as XML character data.
 func appendEscapedXML(b *bytes.Buffer, s string) {
+	appendEscaped(b, s, false)
+}
+
+// appendEscaped writes s as XML character data, or as an attribute value when attr
+// is set. Markup characters become entities, and what XML 1.0 does not allow (control
+// characters, U+FFFE, U+FFFF and invalid UTF-8) becomes U+FFFD, so no value can leave
+// a part malformed. A carriage return, and in an attribute a tab or newline too, is
+// written as a character reference, which a parser would otherwise turn into a newline
+// or a space.
+func appendEscaped(b *bytes.Buffer, s string, attr bool) {
 	last := 0
-	for i := 0; i < len(s); i++ {
+	for i := 0; i < len(s); {
+		c, size := s[i], 1
 		var esc string
-		switch s[i] {
-		case '&':
+		switch {
+		case c == '&':
 			esc = "&amp;"
-		case '<':
+		case c == '<':
 			esc = "&lt;"
-		case '>':
+		case c == '>':
 			esc = "&gt;"
-		default:
+		case c == '"' && attr:
+			esc = "&quot;"
+		case c == '\t' || c == '\n' || c == '\r':
+			if !attr && c != '\r' {
+				i++
+				continue
+			}
+			esc = "&#" + strconv.Itoa(int(c)) + ";"
+		case c < 0x20:
+			esc = "\uFFFD"
+		case c < utf8.RuneSelf:
+			i++
 			continue
+		default:
+			r, n := utf8.DecodeRuneInString(s[i:])
+			if (r != utf8.RuneError || n > 1) && r != 0xFFFE && r != 0xFFFF {
+				i += n
+				continue
+			}
+			esc, size = "\uFFFD", n
 		}
 		b.WriteString(s[last:i])
 		b.WriteString(esc)
-		last = i + 1
+		i += size
+		last = i
 	}
 	b.WriteString(s[last:])
 }
-

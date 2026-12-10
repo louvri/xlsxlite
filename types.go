@@ -13,6 +13,7 @@
 //   - Shared string table with chunked/indexed access for reads
 //   - Style support: fonts, fills, borders, alignment, number formats
 //   - Merge cells, column widths, row heights
+//   - Formulas, hyperlinks, comments (notes) and autofilters on write
 //   - No formula engine, no charts, no images (keeps it lean)
 package xlsxlite
 
@@ -32,14 +33,15 @@ const (
 	CellTypeBool                         // boolean value
 	CellTypeDate                         // date/time value (stored as Excel serial number)
 	CellTypeInlineString                 // inline string (not shared)
+	CellTypeFormula                      // formula (Value is a Formula); write only
 )
 
 // Cell represents a single cell value with optional style.
 // The Value field holds the Go value (string, float64, int, int64, float32, bool,
-// time.Time, or nil). The Type field must match the value's kind. Use the cell
+// time.Time, Formula, or nil). The Type field must match the value's kind. Use the cell
 // constructors (StringCell, NumberCell, etc.) or MakeRow for convenience.
 type Cell struct {
-	Value   any // string, float64, bool, time.Time, or nil
+	Value   any // string, float64, bool, time.Time, Formula, or nil
 	Type    CellType
 	StyleID int // index into the styles table; 0 = default
 }
@@ -51,6 +53,35 @@ type Row struct {
 	Cells    []Cell
 	Height   float64 // custom row height; 0 = default
 	RowIndex int     // 1-based row number
+}
+
+// Formula is a cell value computed by a formula such as "SUM(B2:B9)", in Excel's
+// en-US syntax; surrounding spaces and a leading "=" are dropped, and a blank one
+// fails WriteRow. Result is the value stored beside it for readers that do not
+// calculate (this package's Reader returns it): a string, float64, float32, int, int64,
+// bool or time.Time, the last stored as its Excel serial number (give the cell a date
+// style to show it as one); any other value, nil, NaN and infinities included, stores
+// none. Excel and LibreOffice recalculate every formula when they open a workbook that
+// has one.
+type Formula struct {
+	Expr   string
+	Result any
+}
+
+// Hyperlink links a cell to an external URL, to a place in the workbook through
+// Location (e.g. "'Sheet 2'!A1"), or to a place in the URL's document when both
+// are set. The URL is written as given, so percent-encode it (url.URL's String
+// does). Tooltip is shown on hover.
+type Hyperlink struct {
+	URL      string
+	Location string
+	Tooltip  string
+}
+
+// Comment is a cell's note, shown when the cell is hovered.
+type Comment struct {
+	Author string
+	Text   string
 }
 
 // ──────────────────────────────────────────────
@@ -130,10 +161,12 @@ type MergeCell struct {
 // Pass this to Writer.NewSheet to create a new sheet with the given settings.
 type SheetConfig struct {
 	Name       string
-	ColWidths  map[int]float64  // 0-based col index → width
+	ColWidths  map[int]float64 // 0-based col index → width
 	MergeCells []MergeCell
 	FreezeRow  int // freeze panes: first N rows
 	FreezeCol  int // freeze panes: first N cols
+	// HideGridLines hides the sheet's gridlines, as for a page of text.
+	HideGridLines bool
 }
 
 // ──────────────────────────────────────────────
@@ -143,6 +176,8 @@ type SheetConfig struct {
 const (
 	// MaxColumns is the maximum number of columns supported (Excel's limit: XFD = 16384).
 	MaxColumns = 16384
+	// MaxRows is the maximum number of rows in a sheet (Excel's limit).
+	MaxRows = 1_048_576
 	// MaxSharedStrings is the maximum number of shared strings allowed when reading.
 	MaxSharedStrings = 10_000_000
 	// MaxDecompressedSize is the maximum decompressed size of any single zip entry (256 MB).
@@ -161,9 +196,14 @@ const (
 	nsOfficeDocRels = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 	nsContentTypes  = "http://schemas.openxmlformats.org/package/2006/content-types"
 
+	xmlHeader = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` + "\n"
+
 	relTypeWorksheet     = nsOfficeDocRels + "/worksheet"
 	relTypeStyles        = nsOfficeDocRels + "/styles"
 	relTypeSharedStrings = nsOfficeDocRels + "/sharedStrings"
+	relTypeHyperlink     = nsOfficeDocRels + "/hyperlink"
+	relTypeComments      = nsOfficeDocRels + "/comments"
+	relTypeVMLDrawing    = nsOfficeDocRels + "/vmlDrawing"
 )
 
 // ──────────────────────────────────────────────
