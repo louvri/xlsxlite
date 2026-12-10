@@ -14,7 +14,7 @@ Most Go XLSX libraries load entire worksheet XML DOMs into memory. A 7MB XLSX ca
 |---|---|---|
 | **Architecture** | Full DOM in memory | Streaming XML read/write |
 | **Dependencies** | Multiple | 0 for core (stdlib only); `gcs` subpackage adds `cloud.google.com/go/storage` |
-| **Features** | Full (charts, formulas, images, pivot tables) | Essential (cells, styles, merges, col widths, freeze panes) |
+| **Features** | Full (charts, formulas, images, pivot tables) | Essential (cells, styles, merges, col widths, freeze panes, formulas, hyperlinks, comments, autofilters) |
 | **Write pattern** | Random access (any cell, any order) | Sequential (row-by-row, streaming) |
 | **Read pattern** | Full DOM or streaming option | Streaming iterator only |
 
@@ -168,11 +168,12 @@ xlsxlite.IntCell(100)                      // int
 xlsxlite.BoolCell(true)                    // bool
 xlsxlite.DateCell(time.Now(), dateStyleID) // date with style
 xlsxlite.StyledCell("value", styleID)      // any value with style (type auto-detected)
+xlsxlite.FormulaCell("SUM(B2:B9)")         // formula (no stored result)
 xlsxlite.EmptyCell()                       // empty cell (padding)
 xlsxlite.MakeRow("a", 1, true, nil)       // mixed types in one row
 ```
 
-`MakeRow` accepts: `string`, `float64`, `float32`, `int`, `int64`, `bool`, `Cell`, `nil`. Any other type is converted to a string via `fmt.Sprintf`.
+`MakeRow` accepts: `string`, `float64`, `float32`, `int`, `int64`, `bool`, `Formula`, `Cell`, `nil`. Any other type is converted to a string via `fmt.Sprintf`. A NaN or infinite number, which Excel cannot hold, is written as an empty cell.
 
 ### Cell values on read
 
@@ -185,6 +186,8 @@ When reading cells, values are returned as Go types based on the XLSX cell type:
 | Boolean | `CellTypeBool` | `bool` |
 | Date (detected via style) | `CellTypeDate` | `time.Time` |
 | Empty | `CellTypeEmpty` | `nil` |
+
+A formula cell reads back as its stored result (`Formula.Result`), not as its formula.
 
 ### Leading zeros (phone numbers, zip codes, etc.)
 
@@ -249,6 +252,29 @@ sw.WriteRow(xlsxlite.Row{
 })
 ```
 
+### Formulas
+
+A formula is written as is (a leading `=` is dropped) and is not evaluated. `Result`, when set, is stored beside it for readers that do not calculate, such as this package's `Reader` or a mail preview; Excel and LibreOffice recalculate every formula when they open the workbook, so Excel asks to save it on close.
+
+Write formulas as the file stores them, which is not always as Excel shows them: en-US syntax (`,` between arguments, English function names), and functions newer than Excel 2007 with their prefix (`_xlfn.CONCAT`, `_xlfn.IFS`, `_xlfn.XLOOKUP`), or Excel shows `#NAME?`. An empty formula fails `WriteRow`.
+
+```go
+sw.WriteRow(xlsxlite.MakeRow("total", xlsxlite.Formula{Expr: "SUM(B2:B9)", Result: 1250}))
+```
+
+### Hyperlinks, comments and autofilter
+
+These attach to cells by position (0-based column, 1-based row) and may be added before or after the row is written, until `SheetWriter.Close`; they are kept in memory until then, so memory is O(links + comments), still not O(rows). A cell holds at most one link and one comment.
+
+```go
+sw.AddHyperlink(0, 2, xlsxlite.Hyperlink{URL: "https://example.com/tickets/42", Tooltip: "Open ticket"})
+sw.AddHyperlink(1, 2, xlsxlite.Hyperlink{Location: "'Other sheet'!A1"}) // a place in the workbook
+sw.AddComment(0, 1, xlsxlite.Comment{Author: "report", Text: "One row per ticket"})
+sw.SetAutoFilter(0, 1, 5, rowsWritten+1) // filter buttons on the header row over A1:F(n+1)
+```
+
+Links are not styled: give the cell a blue, underlined style if it should look like one. Excel's limits are enforced: 65,530 links a sheet, a URL of 2,079 characters, and a `Location` or `Tooltip` of 255. A URL is written as given, so percent-encode it (`url.URL`'s `String` does), and with any scheme: check one that comes from untrusted input, as a `file:` or UNC link clicked on Windows can send the user's credentials to its host.
+
 ### Coordinate helpers
 
 ```go
@@ -288,7 +314,7 @@ xlsxlite includes protections against common attack vectors in XLSX processing:
 - **Zip bomb / decompression bomb**: All zip entry reads are capped at 256 MB (`MaxDecompressedSize`)
 - **Shared string table DoS**: Limited to 10M entries (`MaxSharedStrings`)
 - **Column expansion DoS**: Capped at 16,384 columns (`MaxColumns`, Excel's own limit)
-- **XML injection**: All user-provided values written to XML attributes are escaped
+- **XML injection**: All user-provided values written to XML (cells, formulas, links, comments, sheet names) are escaped, and characters XML 1.0 does not allow (control characters, invalid UTF-8) are replaced with U+FFFD, so no value can leave the file malformed
 - **Path traversal**: Relationship targets with `..` or absolute paths are rejected
 - **GCS download size**: Capped at 512 MB (`MaxGCSDownloadSize`)
 
@@ -313,13 +339,13 @@ BenchmarkWrite1MRows-12        5   1134ms/op    499MB/op     7.0M allocs/op
 
 ## What's NOT included (by design)
 
-- Formula calculation engine
+- Formula calculation engine (formulas are written, not evaluated)
 - Charts, sparklines, pivot tables
 - Images / drawings
 - Encryption / decryption
 - Conditional formatting
 - Data validation
-- Comments / rich text
+- Rich text, threaded comments
 
 If you need these features, use a full-featured XLSX library. If you need to stream millions of rows with styling and minimal memory, use xlsxlite.
 
@@ -377,7 +403,7 @@ xlsxlite/
 ├── .github/
 │   └── workflows/
 │       └── ci.yml        # Lint, test, benchmark, and auto-release on merge
-├── xlsxlite_test.go      # Unit tests (55 tests)
+├── xlsxlite_test.go      # Unit tests
 └── bench_test.go         # Benchmarks
 ```
 

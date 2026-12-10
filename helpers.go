@@ -15,13 +15,13 @@ func OpenFile(path string) (*Reader, error) {
 
 	info, err := f.Stat()
 	if err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, fmt.Errorf("stat file: %w", err)
 	}
 
 	r, err := OpenReader(f, info.Size())
 	if err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, err
 	}
 	r.closer = f
@@ -76,7 +76,8 @@ func DateCell(v any, styleID int) Cell {
 
 // StyledCell creates a cell with a specific style. The cell type is auto-detected
 // from the Go value type: string → CellTypeString, float64/float32/int/int64 →
-// CellTypeNumber, bool → CellTypeBool, anything else → CellTypeEmpty.
+// CellTypeNumber, bool → CellTypeBool, Formula → CellTypeFormula, anything else →
+// CellTypeEmpty.
 func StyledCell(v any, styleID int) Cell {
 	t := CellTypeEmpty
 	switch v.(type) {
@@ -86,8 +87,16 @@ func StyledCell(v any, styleID int) Cell {
 		t = CellTypeNumber
 	case bool:
 		t = CellTypeBool
+	case Formula:
+		t = CellTypeFormula
 	}
 	return Cell{Value: v, Type: t, StyleID: styleID}
+}
+
+// FormulaCell creates a cell computed by a formula such as "SUM(B2:B9)", with no
+// stored result; set Formula.Result in a Cell of your own to store one.
+func FormulaCell(expr string) Cell {
+	return Cell{Value: Formula{Expr: expr}, Type: CellTypeFormula}
 }
 
 // EmptyCell returns an empty cell (useful for padding in rows).
@@ -96,7 +105,7 @@ func EmptyCell() Cell {
 }
 
 // MakeRow is a convenience to create a Row from a variadic list of values.
-// Accepted types: string, float64, float32, int, int64, bool, Cell, and nil.
+// Accepted types: string, float64, float32, int, int64, bool, Formula, Cell, and nil.
 // Strings are stored as shared strings with no type coercion (leading zeros are
 // preserved). Any other type is converted to a string via fmt.Sprintf.
 func MakeRow(values ...any) Row {
@@ -117,6 +126,8 @@ func MakeRow(values ...any) Row {
 			cells[i] = Cell{Value: val, Type: CellTypeNumber}
 		case bool:
 			cells[i] = BoolCell(val)
+		case Formula:
+			cells[i] = Cell{Value: val, Type: CellTypeFormula}
 		case nil:
 			cells[i] = EmptyCell()
 		default:
