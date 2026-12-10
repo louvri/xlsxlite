@@ -57,12 +57,12 @@ type Row struct {
 
 // Formula is a cell value computed by a formula such as "SUM(B2:B9)", in Excel's
 // en-US syntax; surrounding spaces and a leading "=" are dropped, and a blank one
-// fails WriteRow. Result is
-// the value stored beside it for readers that do not calculate (this package's Reader
-// returns it): a string, float64, float32, int, int64, bool or time.Time, the last
-// stored as its Excel serial number (give the cell a date style to show it as one);
-// any other value, nil, NaN and infinities included, stores none. Excel and LibreOffice
-// recalculate every formula when they open a workbook that has one.
+// fails WriteRow. Result is the value stored beside it for readers that do not
+// calculate (this package's Reader returns it): a string, float64, float32, int, int64,
+// bool or time.Time, the last stored as its Excel serial number (give the cell a date
+// style to show it as one); any other value, nil, NaN and infinities included, stores
+// none. Excel and LibreOffice recalculate every formula when they open a workbook that
+// has one.
 type Formula struct {
 	Expr   string
 	Result any

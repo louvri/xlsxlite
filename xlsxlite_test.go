@@ -1902,6 +1902,8 @@ func TestFormulaCells(t *testing.T) {
 			FormulaCell("NOW()"),
 			{Value: Formula{Expr: "1/0", Result: math.NaN()}, Type: CellTypeFormula},
 			{Value: Formula{Expr: "DATE(2024,1,2)", Result: time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)}, Type: CellTypeFormula},
+			{Value: Formula{Expr: "1/0", Result: math.Inf(1)}, Type: CellTypeFormula},
+			{Value: Formula{Expr: "-1/0", Result: float32(math.Inf(-1))}, Type: CellTypeFormula},
 		}})
 		_ = sw.Close()
 	}
@@ -1913,7 +1915,9 @@ func TestFormulaCells(t *testing.T) {
 		`<c r="D2"><f>A1/B1</f><v>0.5</v></c>`,
 		`<c r="E2"><f>NOW()</f></c>`,
 		`<c r="F2"><f>1/0</f></c>`,
-		`<c r="G2"><f>DATE(2024,1,2)</f><v>45293</v></c>`)
+		`<c r="G2"><f>DATE(2024,1,2)</f><v>45293</v></c>`,
+		`<c r="H2"><f>1/0</f></c>`,
+		`<c r="I2"><f>-1/0</f></c>`)
 	assertContains(t, "workbook.xml", parts["xl/workbook.xml"], `<calcPr fullCalcOnLoad="1"/>`)
 
 	rows := readAllRows(t, writeAndRead(t, write), "F")
@@ -2086,6 +2090,11 @@ func TestAnnotationErrors(t *testing.T) {
 	}
 	if err := sw.AddHyperlink(2, 1, Hyperlink{Location: strings.Repeat("é", maxLinkTextChars)}); err != nil {
 		t.Errorf("a location of %d characters: %v", maxLinkTextChars, err)
+	}
+	atLimit := "https://example.com/"
+	atLimit += strings.Repeat("é", maxURLLength-len(atLimit))
+	if err := sw.AddHyperlink(2, 2, Hyperlink{URL: atLimit}); err != nil {
+		t.Errorf("a URL of %d characters: %v", maxURLLength, err)
 	}
 
 	if err := sw.Close(); err != nil {

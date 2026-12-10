@@ -136,11 +136,11 @@ func (sw *SheetWriter) writeHeader() error {
 	b.WriteString(`">`)
 	b.WriteByte('\n')
 
-	// The sheet's view: its frozen panes and gridlines. Only the first sheet is
-	// selected: Excel opens several selected sheets grouped, and an edit to one then
-	// changes them all.
+	// The sheet's view, when it has one: its frozen panes and gridlines. Only the first
+	// sheet is selected: Excel opens several selected sheets grouped, and an edit to one
+	// then changes them all. With none selected, readers open the first.
 	frozen := sw.config.FreezeRow > 0 || sw.config.FreezeCol > 0
-	if frozen || sw.config.HideGridLines || sw.sheetIndex == 1 {
+	if frozen || sw.config.HideGridLines {
 		b.WriteString(`<sheetViews><sheetView`)
 		if sw.config.HideGridLines {
 			b.WriteString(` showGridLines="0"`)
